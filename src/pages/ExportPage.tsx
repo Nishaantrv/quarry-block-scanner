@@ -121,23 +121,63 @@ export default function ExportPage() {
 
     const doc = printWindow.document;
     const clone = content.cloneNode(true) as HTMLDivElement;
+    const isInspectionReport = activeDoc === 'inspection-report';
+
+    const existingStyles = Array.from(document.styleSheets)
+      .map(sheet => {
+        try {
+          return Array.from(sheet.cssRules).map(rule => rule.cssText).join('\n');
+        } catch (e) {
+          return '';
+        }
+      })
+      .join('\n');
 
     const printStyles = `
-      @page { 
-        size: A4 portrait; 
-        margin: 15mm; 
+      ${existingStyles}
+
+      @page {
+        size: A4 portrait;
+        margin: ${isInspectionReport ? '0' : '10mm'};
       }
-      body { 
-        margin: 0; 
-        padding: 0; 
-        background: white; 
-        -webkit-print-color-adjust: exact; 
-        print-color-adjust: exact;
+      html, body {
+        margin: 0 !important;
+        padding: 0 !important;
+        background: white !important;
+        -webkit-print-color-adjust: exact !important;
+        print-color-adjust: exact !important;
       }
       .print-wrapper {
-        width: 210mm;
+        width: ${isInspectionReport ? '210mm' : '100%'};
         margin: 0;
+        padding: 0;
         background: white;
+      }
+      .report-container {
+        display: block !important;
+        gap: 0 !important;
+        padding: 0 !important;
+        margin: 0 !important;
+      }
+      .report-sheet {
+        width: 210mm !important;
+        height: 297mm !important;
+        min-height: 297mm !important;
+        max-height: 297mm !important;
+        padding: 8mm !important;
+        margin: 0 !important;
+        box-sizing: border-box !important;
+        box-shadow: none !important;
+        border: none !important;
+        overflow: hidden !important;
+        break-after: page !important;
+        page-break-after: always !important;
+        break-inside: avoid !important;
+        page-break-inside: avoid !important;
+      }
+      .report-sheet:last-child {
+        break-after: auto !important;
+        page-break-after: auto !important;
       }
       .page-break {
         break-after: page;
@@ -147,23 +187,14 @@ export default function ExportPage() {
         break-inside: avoid;
         page-break-inside: avoid;
       }
-      ${Array.from(document.styleSheets)
-        .map(sheet => {
-          try {
-            return Array.from(sheet.cssRules).map(rule => rule.cssText).join('\n');
-          } catch (e) {
-            return '';
-          }
-        })
-        .join('\n')}
     `;
 
+    doc.title = docs.find(d => d.key === activeDoc)?.label || 'Document';
     const style = doc.createElement('style');
     style.textContent = printStyles;
     doc.head.appendChild(style);
-    
-    // Force some styles on the clone to ensure it fits the paper
-    clone.style.width = '210mm';
+
+    clone.style.width = isInspectionReport ? '210mm' : '100%';
     clone.style.margin = '0';
     clone.style.boxShadow = 'none';
 
@@ -1286,28 +1317,158 @@ function PaginatedAbstract({ h, cp, blocks, createdAt, compactCellStyle, compact
     items.push({ kind: 'e2e-total', count: blocks.length, total: totalGrossCbm });
   }
 
-  items.push({ kind: 'signature' });
+  // Height-budget pagination calibrated for A4 (210mm x 297mm = 1122.5px)
+  // Minus 8mm top/bottom outer padding (60.5px), 3pt top/bottom frame border (8px), and p-4 inner padding (32px) = 1022px usable
+  const FIRST_PAGE_BUDGET = 885; // ~1022px - ~137px first-page report header (with bottom margin)
+  const OTHER_PAGE_BUDGET = 980; // ~1022px - ~42px continuation header (with bottom margin)
 
-  // No pagination — render everything on a single page
-  const pages: any[][] = [items];
+  const estimateItemHeight = (item: any, isFirstOnPage: boolean): number => {
+    switch (item.kind) {
+      case 'type-title':
+      case 'type-title-cont':
+        // Material badge + customer badge + table header row + table borders & margin
+        return isFirstOnPage ? 114 : 134;
+      case 'e2e-title':
+      case 'e2e-title-cont':
+        // E2E badge + table header row + table borders & margin
+        return isFirstOnPage ? 84 : 104;
+      case 'row':
+        return 27;
+      case 'e2e-row': {
+        const remarksText = [item.block?.defectDescription, item.block?.remarks]
+          .filter(Boolean)
+          .filter((s: string) => s !== '-')
+          .join(' / ');
+        const extraLines = remarksText.length > 26 ? Math.ceil(remarksText.length / 26) - 1 : 0;
+        return 27 + extraLines * 16;
+      }
+      case 'type-total':
+      case 'e2e-total':
+        return 36;
+      case 'grand-total':
+        // Top divider + bordered GRAND TOTAL table
+        return 96;
+      default:
+        return 0;
+    }
+  };
+
+  const isTitleKind = (kind?: string) =>
+    kind === 'type-title' || kind === 'type-title-cont' || kind === 'e2e-title' || kind === 'e2e-title-cont';
+
+  const pages: any[][] = [];
+  let currentPage: any[] = [];
+  let usedHeight = 0;
+
+  const getPageBudget = () => (pages.length === 0 ? FIRST_PAGE_BUDGET : OTHER_PAGE_BUDGET);
+
+  const pushNewPage = () => {
+    if (currentPage.length > 0) {
+      pages.push(currentPage);
+      currentPage = [];
+      usedHeight = 0;
+    }
+  };
+
+  for (let i = 0; i < items.length; i++) {
+    const item = items[i];
+    const isFirst = currentPage.length === 0;
+    const budget = getPageBudget();
+    const itemHeight = estimateItemHeight(item, isFirst);
+
+    // Start End-to-End table on a clean page when following Net Measurement tables
+    if (item.kind === 'e2e-title' && currentPage.length > 0) {
+      pushNewPage();
+    } else if (item.kind === 'type-title' || item.kind === 'e2e-title') {
+      // Never orphan a section title at the bottom without at least 1 row
+      const nextItem = items[i + 1];
+      const nextHeight = nextItem ? estimateItemHeight(nextItem, false) : 0;
+      if (currentPage.length > 0 && usedHeight + itemHeight + nextHeight > budget) {
+        pushNewPage();
+      }
+    } else if (usedHeight + itemHeight > budget && currentPage.length > 0) {
+      if (item.kind === 'type-total' || item.kind === 'e2e-total') {
+        // Pull the last data row with the total so TOTAL is never orphaned without data rows
+        const prev = currentPage[currentPage.length - 1];
+        const prevPrev = currentPage[currentPage.length - 2];
+        const canPullRow = prev && (prev.kind === 'row' || prev.kind === 'e2e-row') && !isTitleKind(prevPrev?.kind);
+        const pulledRow = canPullRow ? currentPage.pop() : null;
+
+        pushNewPage();
+
+        const contTitle = item.kind === 'type-total'
+          ? { kind: 'type-title-cont', preset: item.preset }
+          : { kind: 'e2e-title-cont' };
+        currentPage.push(contTitle);
+        usedHeight += estimateItemHeight(contTitle, true);
+
+        if (pulledRow) {
+          currentPage.push(pulledRow);
+          usedHeight += estimateItemHeight(pulledRow, false);
+        }
+      } else if (item.kind === 'grand-total') {
+        // If GRAND TOTAL overflows right after a type-total, pull last row + type-total so GRAND TOTAL isn't alone
+        const prev = currentPage[currentPage.length - 1];
+        const prevPrev = currentPage[currentPage.length - 2];
+        const prevPrevPrev = currentPage[currentPage.length - 3];
+        const canPullTail =
+          prev?.kind === 'type-total' &&
+          prevPrev?.kind === 'row' &&
+          !isTitleKind(prevPrevPrev?.kind);
+
+        if (canPullTail) {
+          const pulledTotal = currentPage.pop();
+          const pulledRow = currentPage.pop();
+          pushNewPage();
+          const contTitle = { kind: 'type-title-cont', preset: pulledTotal.preset };
+          currentPage.push(contTitle, pulledRow, pulledTotal);
+          usedHeight +=
+            estimateItemHeight(contTitle, true) +
+            estimateItemHeight(pulledRow, false) +
+            estimateItemHeight(pulledTotal, false);
+        } else {
+          pushNewPage();
+        }
+      } else {
+        pushNewPage();
+        if (item.kind === 'row') {
+          const contTitle = { kind: 'type-title-cont', preset: item.preset };
+          currentPage.push(contTitle);
+          usedHeight += estimateItemHeight(contTitle, true);
+        } else if (item.kind === 'e2e-row') {
+          const contTitle = { kind: 'e2e-title-cont' };
+          currentPage.push(contTitle);
+          usedHeight += estimateItemHeight(contTitle, true);
+        }
+      }
+    }
+
+    const finalHeight = estimateItemHeight(item, currentPage.length === 0);
+    currentPage.push(item);
+    usedHeight += finalHeight;
+  }
+
+  if (currentPage.length > 0) {
+    pages.push(currentPage);
+  }
 
   return (
     <>
       {pages.map((pageItems, pIdx) => (
-        <div key={pIdx} className="bg-white text-black p-[5mm] shadow-[0_20px_50px_rgba(0,0,0,0.15)] w-[210mm] min-h-[297mm] relative border border-zinc-100 print:shadow-none print:m-0 page-break flex flex-col items-center justify-start pt-2">
+        <div key={pIdx} className="report-sheet bg-white text-black p-[8mm] shadow-[0_20px_50px_rgba(0,0,0,0.15)] w-[210mm] min-h-[297mm] relative border border-zinc-100 print:shadow-none print:m-0 print:border-0 flex flex-col items-center justify-start">
           <div className="border-[3pt] border-black w-full flex-1 bg-white p-4 flex flex-col">
             {/* Header only on first page */}
             {pIdx === 0 && (
               <>
-                <div className="flex justify-end mb-2">
+                <div className="flex justify-end mb-1">
                   <div className="text-[10pt] font-black uppercase tracking-widest text-[#1a365d]">
                     DATE: {createdAt ? new Date(createdAt).toLocaleDateString('en-GB') : new Date().toLocaleDateString('en-GB')}
                   </div>
                 </div>
                 
-                <div className="flex flex-col items-center border-b-[3pt] border-black pb-4 mb-6 text-center">
+                <div className="flex flex-col items-center border-b-[3pt] border-black pb-3 mb-4 text-center">
                   <h2 className="text-[20pt] font-[1000] uppercase tracking-[0.15em] text-[#1a365d] mb-1">DAKSHIN EXPORTS</h2>
-                  <h3 className="text-[9pt] font-black uppercase tracking-[0.3em] text-zinc-400 mb-3">{cp.companyName}</h3>
+                  <h3 className="text-[9pt] font-black uppercase tracking-[0.3em] text-zinc-400 mb-2">{cp.companyName}</h3>
                   <h1 className="text-2xl font-[1000] text-black leading-none uppercase tracking-tighter">
                     Inspection Report - Abstract
                   </h1>
@@ -1316,13 +1477,13 @@ function PaginatedAbstract({ h, cp, blocks, createdAt, compactCellStyle, compact
             )}
 
             {pIdx > 0 && (
-               <div className="flex justify-between items-center border-b-2 border-zinc-100 pb-2 mb-4">
-                  <span className="text-[10pt] font-black text-[#1a365d] uppercase tracking-widest">Inspection Report - Abstract (Cont.)</span>
-                  <span className="text-[8pt] font-bold text-zinc-400">PAGE {pIdx + 1}</span>
-               </div>
+              <div className="flex justify-between items-center border-b-2 border-zinc-200 pb-2 mb-3">
+                <span className="text-[10pt] font-black text-[#1a365d] uppercase tracking-widest">Inspection Report - Abstract (Cont.)</span>
+                <span className="text-[8pt] font-bold text-zinc-400">PAGE {pIdx + 1}</span>
+              </div>
             )}
 
-            <div className="px-4 flex-1 space-y-4">
+            <div className="px-4 flex-1">
               {renderPageTable(pageItems, compactCellStyle, compactHeaderStyle, cp, h)}
             </div>
           </div>
@@ -1339,113 +1500,111 @@ function renderPageTable(items: any[], compactCellStyle: any, compactHeaderStyle
 
   items.forEach((item, idx) => {
     if (item.kind === 'type-title' || item.kind === 'type-title-cont') {
-       if (currentTable.length > 0) {
-          result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, null, h));
-          currentTable = [];
-       }
-       const displayName = getPresetDisplayName(item.preset, h);
-       const customerText = (displayName && displayName !== 'ALLOWANCE') ? displayName : `BLOCKS`;
-       
-       let materialName = 'MATERIAL';
-       const typedMaterial = (h.stoneType || h.stoneDescription || '').trim().toUpperCase();
-       if (typedMaterial) {
-         materialName = `MATERIAL - ${typedMaterial}`;
-       }
+      if (currentTable.length > 0) {
+        result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, null, h, `tbl-${idx}`));
+        currentTable = [];
+      }
+      const displayName = getPresetDisplayName(item.preset, h);
+      const customerText = (displayName && displayName !== 'ALLOWANCE') ? displayName : `BLOCKS`;
 
-       result.push(
-          <div key={`title-${idx}`} className="flex flex-col gap-2 mt-6 first:mt-0 mb-2">
-            <div className="flex items-center gap-4">
-              <div className="bg-[#1a365d] text-white px-4 py-1.5 font-black uppercase tracking-[0.2em] text-[10pt] border-2 border-black shadow-[4px_4px_0px_rgba(0,0,0,1)]">
-                {materialName} {item.kind === 'type-title-cont' && '(CONT.)'}
-              </div>
-              <div className="h-[2pt] flex-1 bg-black"></div>
-            </div>
-            <div>
-              <div className="inline-block bg-[#1a365d] text-white px-3 py-1 font-black uppercase tracking-[0.2em] text-[8pt] border-2 border-black shadow-[3px_3px_0px_rgba(0,0,0,1)]">
-                {customerText}
-              </div>
-            </div>
-          </div>
-       );
-       currentPreset = item.preset;
-    } else if (item.kind === 'row') {
-       currentTable.push(item);
-       currentPreset = item.preset;
-    } else if (item.kind === 'type-total') {
-       if (currentTable.length > 0) {
-          result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, item, h));
-          currentTable = [];
-       } else {
-          // Total only
-          result.push(renderActualTable([], currentPreset, compactCellStyle, compactHeaderStyle, item, h));
-       }
-    } else if (item.kind === 'grand-total') {
-       result.push(
-          <React.Fragment key={`grand-${idx}`}>
-            <div className="mt-8 pt-4 border-t-2 border-black">
-               <table style={{ width: '100%', borderCollapse: 'collapse', border: '3pt solid black' }}>
-                  <tbody>
-                     <tr style={{ background: '#1a365d', color: '#fff', fontSize: '14pt' }}>
-                        <td style={{ padding: '12px', fontWeight: '900', textAlign: 'right', width: '70%', textTransform: 'uppercase' }}>GRAND TOTAL ({String(item.count).padStart(2, '0')} BLOCKS):</td>
-                        <td style={{ padding: '12px', fontWeight: '900', textAlign: 'center', background: '#fff', color: '#1a365d', borderLeft: '3pt solid black' }}>{item.total.toFixed(3)} m³</td>
-                     </tr>
-                  </tbody>
-               </table>
-            </div>
-          </React.Fragment>
-       );
-    } else if (item.kind === 'signature') {
-       // Signature footer removed as requested
-    } else if (item.kind === 'e2e-title' || item.kind === 'e2e-title-cont') {
-       if (currentTable.length > 0) {
-          if (currentPreset) {
-            result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, null, h));
-          } else {
-            result.push(renderActualEndToEndTable(currentTable.map(r => r.block), compactCellStyle, compactHeaderStyle));
-          }
-          currentTable = [];
-       }
-       result.push(
-          <div key={`e2e-title-${idx}`} className="flex items-center gap-4 mt-8 first:mt-0 mb-3">
-            <div className="bg-[#1a365d] text-white px-4 py-1.5 font-black uppercase tracking-[0.2em] text-[10pt] border-2 border-black shadow-[4px_4px_0_rgba(0,0,0,1)]">
-              END TO END MEASUREMENT OF BLOCKS {item.kind === 'e2e-title-cont' && '(CONT.)'}
+      let materialName = 'MATERIAL';
+      const typedMaterial = (h.stoneType || h.stoneDescription || '').trim().toUpperCase();
+      if (typedMaterial) {
+        materialName = `MATERIAL - ${typedMaterial}`;
+      }
+
+      result.push(
+        <div key={`title-${idx}`} className="flex flex-col gap-1.5 mt-5 first:mt-0 mb-2">
+          <div className="flex items-center gap-4">
+            <div className="bg-[#1a365d] text-white px-4 py-1 font-black uppercase tracking-[0.2em] text-[10pt] border-2 border-black shadow-[4px_4px_0px_rgba(0,0,0,1)]">
+              {materialName} {item.kind === 'type-title-cont' && '(CONT.)'}
             </div>
             <div className="h-[2pt] flex-1 bg-black"></div>
           </div>
-       );
-       currentPreset = null;
+          <div>
+            <div className="inline-block bg-[#1a365d] text-white px-3 py-0.5 font-black uppercase tracking-[0.2em] text-[8pt] border-2 border-black shadow-[3px_3px_0px_rgba(0,0,0,1)]">
+              {customerText}
+            </div>
+          </div>
+        </div>
+      );
+      currentPreset = item.preset;
+    } else if (item.kind === 'row') {
+      currentTable.push(item);
+      currentPreset = item.preset;
+    } else if (item.kind === 'type-total') {
+      if (currentTable.length > 0) {
+        result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, item, h, `tbl-${idx}`));
+        currentTable = [];
+      } else {
+        result.push(renderActualTable([], currentPreset, compactCellStyle, compactHeaderStyle, item, h, `tbl-${idx}`));
+      }
+    } else if (item.kind === 'grand-total') {
+      result.push(
+        <React.Fragment key={`grand-${idx}`}>
+          <div className="mt-6 pt-4 border-t-2 border-black break-inside-avoid">
+            <table style={{ width: '100%', borderCollapse: 'collapse', border: '3pt solid black' }}>
+              <tbody>
+                <tr style={{ background: '#1a365d', color: '#fff', fontSize: '14pt' }}>
+                  <td style={{ padding: '10px 12px', fontWeight: '900', textAlign: 'right', width: '70%', textTransform: 'uppercase' }}>GRAND TOTAL ({String(item.count).padStart(2, '0')} BLOCKS):</td>
+                  <td style={{ padding: '10px 12px', fontWeight: '900', textAlign: 'center', background: '#fff', color: '#1a365d', borderLeft: '3pt solid black' }}>{item.total.toFixed(3)} m³</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </React.Fragment>
+      );
+    } else if (item.kind === 'signature') {
+      // Signature footer removed as requested
+    } else if (item.kind === 'e2e-title' || item.kind === 'e2e-title-cont') {
+      if (currentTable.length > 0) {
+        if (currentPreset) {
+          result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, null, h, `tbl-${idx}`));
+        } else {
+          result.push(renderActualEndToEndTable(currentTable, compactCellStyle, compactHeaderStyle, undefined, `e2e-${idx}`));
+        }
+        currentTable = [];
+      }
+      result.push(
+        <div key={`e2e-title-${idx}`} className="flex items-center gap-4 mt-6 first:mt-0 mb-2">
+          <div className="bg-[#1a365d] text-white px-4 py-1 font-black uppercase tracking-[0.2em] text-[10pt] border-2 border-black shadow-[4px_4px_0_rgba(0,0,0,1)]">
+            END TO END MEASUREMENT OF BLOCKS {item.kind === 'e2e-title-cont' && '(CONT.)'}
+          </div>
+          <div className="h-[2pt] flex-1 bg-black"></div>
+        </div>
+      );
+      currentPreset = null;
     } else if (item.kind === 'e2e-row') {
-       currentTable.push(item);
-       currentPreset = null;
+      currentTable.push(item);
+      currentPreset = null;
     } else if (item.kind === 'e2e-total') {
-       if (currentTable.length > 0) {
-          result.push(renderActualEndToEndTable(currentTable.map(r => r.block), compactCellStyle, compactHeaderStyle, item));
-          currentTable = [];
-       } else {
-          result.push(renderActualEndToEndTable([], compactCellStyle, compactHeaderStyle, item));
-       }
+      if (currentTable.length > 0) {
+        result.push(renderActualEndToEndTable(currentTable, compactCellStyle, compactHeaderStyle, item, `e2e-${idx}`));
+        currentTable = [];
+      } else {
+        result.push(renderActualEndToEndTable([], compactCellStyle, compactHeaderStyle, item, `e2e-${idx}`));
+      }
     } else if (item.kind === 'end-to-end-table') {
-       result.push(renderActualEndToEndTable(item.blocks, compactCellStyle, compactHeaderStyle));
+      result.push(renderActualEndToEndTable(item.blocks, compactCellStyle, compactHeaderStyle, undefined, `e2e-${idx}`));
     }
   });
 
   if (currentTable.length > 0) {
-     if (currentPreset) {
-        result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, null, h));
-     } else {
-        result.push(renderActualEndToEndTable(currentTable.map(r => r.block), compactCellStyle, compactHeaderStyle));
-     }
+    if (currentPreset) {
+      result.push(renderActualTable(currentTable, currentPreset, compactCellStyle, compactHeaderStyle, null, h, 'tbl-end'));
+    } else {
+      result.push(renderActualEndToEndTable(currentTable, compactCellStyle, compactHeaderStyle, undefined, 'e2e-end'));
+    }
   }
 
   return result;
 }
 
-function renderActualTable(rows: any[], preset: any, compactCellStyle: any, compactHeaderStyle: any, totalItem?: any, h?: any) {
+function renderActualTable(rows: any[], preset: any, compactCellStyle: any, compactHeaderStyle: any, totalItem?: any, h?: any, tableKey?: string) {
   const totalText = `TOTAL`;
 
-
-   return (
-    <table key={preset?.id + (rows[0]?.kind || '')} style={{ width: '100%', borderCollapse: 'collapse', border: '2pt solid black' }} className="mb-4">
+  return (
+    <table key={tableKey || (preset?.id + (rows[0]?.kind || ''))} style={{ width: '100%', borderCollapse: 'collapse', border: '2pt solid black' }} className="mb-3">
       <thead>
         <tr style={{ background: '#1a365d', color: '#fff' }}>
           <th style={{ ...compactHeaderStyle, width: '10%', color: '#fff', background: '#1a365d' }}>SR NO</th>
@@ -1456,7 +1615,7 @@ function renderActualTable(rows: any[], preset: any, compactCellStyle: any, comp
         </tr>
       </thead>
       <tbody>
-        {rows.map((r, idx) => {
+        {rows.map((r) => {
           const allow = r.block.allowance !== undefined ? r.block.allowance : (r.preset?.allowance || 0);
           return (
             <tr key={r.block.id} style={{ background: r.bIdx % 2 === 0 ? '#fff' : '#f9fafb' }}>
@@ -1478,12 +1637,12 @@ function renderActualTable(rows: any[], preset: any, compactCellStyle: any, comp
         )}
       </tbody>
     </table>
-   );
+  );
 }
 
-function renderActualEndToEndTable(blocks: any[], compactCellStyle: any, compactHeaderStyle: any, totalItem?: any) {
+function renderActualEndToEndTable(rowsOrBlocks: any[], compactCellStyle: any, compactHeaderStyle: any, totalItem?: any, tableKey?: string) {
   return (
-    <table key="e2e-table-actual" style={{ width: '100%', borderCollapse: 'collapse', border: '2pt solid black' }} className="mb-4">
+    <table key={tableKey || 'e2e-table-actual'} style={{ width: '100%', borderCollapse: 'collapse', border: '2pt solid black' }} className="mb-3">
       <thead>
         <tr style={{ background: '#1a365d', color: '#fff' }}>
           <th style={{ ...compactHeaderStyle, width: '10%', color: '#fff', background: '#1a365d' }}>SR NO</th>
@@ -1494,15 +1653,17 @@ function renderActualEndToEndTable(blocks: any[], compactCellStyle: any, compact
         </tr>
       </thead>
       <tbody>
-        {blocks.map((b: any, idx: number) => {
+        {rowsOrBlocks.map((entry: any, idx: number) => {
+          const b = entry?.block || entry;
+          const srNo = entry?.bIdx !== undefined ? entry.bIdx + 1 : idx + 1;
           const l1 = b.l1EndToEnd || b.l1;
           const l2 = b.l2EndToEnd || b.l2;
           const l3 = b.l3EndToEnd || b.l3;
           const physicalCbm = (l1 * l2 * l3) / 1000000;
-          
+
           return (
-            <tr key={b.id} style={{ background: idx % 2 === 0 ? '#fff' : '#f9fafb' }}>
-              <td style={{ ...compactCellStyle }}>{idx + 1}</td>
+            <tr key={b.id} style={{ background: (srNo - 1) % 2 === 0 ? '#fff' : '#f9fafb' }}>
+              <td style={{ ...compactCellStyle }}>{srNo}</td>
               <td style={{ ...compactCellStyle, fontWeight: 'bold' }}>{String(b.blockNo).padStart(3, '0')}</td>
               <td style={{ ...compactCellStyle }}>
                 {l1} × {l2} × {l3}
@@ -1542,7 +1703,8 @@ function NormalReportBody({ blocks, cp, h, inspectionPhotos, createdAt }: any) {
   const compactCellStyle = {
     ...cellStyle,
     padding: '4px 6px',
-    fontSize: '9.5pt'
+    fontSize: '9.5pt',
+    lineHeight: 1.25
   };
   const headerStyle = { 
     ...cellStyle, 
@@ -1555,14 +1717,15 @@ function NormalReportBody({ blocks, cp, h, inspectionPhotos, createdAt }: any) {
   };
   const compactHeaderStyle = {
     ...headerStyle,
-    padding: '6px 4px',
-    fontSize: '8pt'
+    padding: '5px 4px',
+    fontSize: '8pt',
+    lineHeight: 1.25
   };
 
   const totalCbm = blocks.reduce((acc: any, b: any) => acc + (b.netCbm || 0), 0);
 
   return (
-    <div className="flex flex-col items-center gap-12 py-12">
+    <div className="report-container flex flex-col items-center gap-12 py-12 print:block print:gap-0 print:py-0">
       {/* PAGES: SUMMARY ABSTRACT SHEETS (Paginated) */}
       <PaginatedAbstract 
         h={h} 
@@ -1580,7 +1743,7 @@ function NormalReportBody({ blocks, cp, h, inspectionPhotos, createdAt }: any) {
         return (
           <React.Fragment key={b.id}>
             {/* SHEET 1: HEADER (if first) + TABLE + REMARKS */}
-            <div className="bg-white text-black p-[5mm] shadow-[0_20px_50px_rgba(0,0,0,0.15)] w-[210mm] min-h-[297mm] relative overflow-hidden border border-zinc-100 print:shadow-none print:m-0 page-break flex flex-col items-center justify-center">
+            <div className="report-sheet bg-white text-black p-[8mm] shadow-[0_20px_50px_rgba(0,0,0,0.15)] w-[210mm] min-h-[297mm] relative overflow-hidden border border-zinc-100 print:shadow-none print:m-0 print:border-0 flex flex-col items-center justify-center">
               <div className="border-[3pt] border-black w-full flex-1 bg-white p-4 flex flex-col">
 
 
@@ -1648,7 +1811,7 @@ function NormalReportBody({ blocks, cp, h, inspectionPhotos, createdAt }: any) {
             {photos.map((url, pIdx) => (
               <div 
                 key={`${b.id}-photo-${pIdx}`} 
-                className="bg-white text-black p-[5mm] shadow-[0_20px_50px_rgba(0,0,0,0.15)] w-[210mm] min-h-[297mm] relative overflow-hidden border border-zinc-100 print:shadow-none print:m-0 page-break flex flex-col items-center justify-center"
+                className="report-sheet bg-white text-black p-[8mm] shadow-[0_20px_50px_rgba(0,0,0,0.15)] w-[210mm] min-h-[297mm] relative overflow-hidden border border-zinc-100 print:shadow-none print:m-0 print:border-0 flex flex-col items-center justify-center"
               >
                 <div className="border-[3pt] border-black w-full flex-1 bg-white p-8 flex flex-col items-center">
                    <div className="text-xl font-black uppercase text-[#1a365d] tracking-[0.2em] border-b-2 border-slate-200 pb-2 mb-12 text-center w-full">
@@ -1665,7 +1828,7 @@ function NormalReportBody({ blocks, cp, h, inspectionPhotos, createdAt }: any) {
                            alt={`Block ${b.blockNo} - Side ${String.fromCharCode(65 + pIdx)}`} 
                            className="block h-auto w-auto max-w-full" 
                            style={{ 
-                             maxHeight: '750px', 
+                             maxHeight: '720px', 
                              transform: `rotate(${h.photoRotations?.[url] || 0}deg)`,
                              backgroundColor: '#ffffff'
                            }} 
